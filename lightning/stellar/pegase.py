@@ -13,15 +13,15 @@ from scipy.interpolate import interp1d
 from scipy.integrate import trapz
 from scipy.io import readsav
 
-from .base import BaseEmissionModel
+from ..base import BaseEmissionModel
 
-__all__ = ['StellarModel']
+__all__ = ['PEGASEModel']
 
 #################################
 # Build stellar pop'ns
 # from PEGASE
 #################################
-class StellarModel(BaseEmissionModel):
+class PEGASEModel(BaseEmissionModel):
     '''Stellar emission models generated using Pégase.
 
     These models are either:
@@ -95,9 +95,8 @@ class StellarModel(BaseEmissionModel):
             self.path_to_models = self.path_to_models + '04-single_burst/Kroupa01/' + 'Kroupa01_Z%5.3f_spec.idl' % (Z_met)
         if (age is None):
             raise ValueError('Ages of stellar models must be specified.')
+
         self.age = age
-        #self.redshift = redshift
-        #self.filter_labels = filter_labels
         self.step = step
         self.metallicity = Z_met
 
@@ -127,10 +126,30 @@ class StellarModel(BaseEmissionModel):
         z = (dv / const.c.to(u.km / u.s)).value
 
         if(nebular_effects):
-        # if(add_lines):
+            self.nebular = True
+            # Line names aren't given, so we have to
+            # establish them here. We're missing HeII lines,
+            # notabley, along with CIII and SIII
+            line_idcs = {'Ly_A': 29,
+                         'OIII1666':46,
+                         'CIII1909': 38,
+                         'OII3726':44,
+                         'Hbeta':0,
+                         'OIII5007': 48,
+                         'Halpha':1,
+                         'NII6584':42,
+                         'SII6716':53,
+                         'SII6730':53,
+                         'SIII9068':-4,
+                         'HeI1.083':33
+                         }
 
-            wave_lines = burst_dict['wlines'] # Wavelength of lines
-            l_lines = burst_dict['l_lines'] # Integrated luminosity of lines
+            Nlines = len(line_idcs)
+            wave_lines = burst_dict['wlines'] # Wavelength of lines (Nlines,)
+            l_lines = burst_dict['l_lines'] # Integrated luminosity of lines (Nlines, Nages)
+            wave_lines_strong = np.array([wave_lines[idx] for idx in line_idcs.values()])
+            l_lines_strong = np.array([l_lines[idx,:] for idx in line_idcs.values()])
+            line_names_strong = list(line_idcs.keys())
 
             # For each timestep...
             for j,t in enumerate(time):
@@ -154,13 +173,14 @@ class StellarModel(BaseEmissionModel):
             lnu_age = np.zeros((Nbins, len(wave_model)), dtype='double') # Lnu(wave) per bin
             lbol_age = np.zeros(Nbins, dtype='double') # Bolometric luminosity in bin
             mstar_age = np.zeros(Nbins, dtype='double') # Mass in bin
+            if (nebular_effects): l_lines_age = np.zeros((Nbins, Nlines)) # Integrated line luminosities
 
             #dt = 5.e5 # Time resolution in years
             n_substeps = 100 # number of time divisions -- faster to do it this way, seemingly no loss of accuracy
             #t0 = time_module.time()
             for i in np.arange(Nbins):
 
-                if (i == Nbins - 1): dt = 1e6
+                #if (i == Nbins - 1): dt = 1e6
 
                 ti = age[i]
                 tf = age[i + 1]
@@ -176,6 +196,10 @@ class StellarModel(BaseEmissionModel):
                 # Vectorize later
                 for j in np.arange(len(nu_model_obs)):
                     lnu_age[i,j] = trapz(np.interp(tf - time_substeps, time, lnu_obs[j,:])[integrate_here], time_substeps[integrate_here])
+
+                if (nebular_effects):
+                    for j in np.arange(Nlines):
+                        l_lines_age[i,j] = trapz(np.interp(tf - time_substeps, time, l_lines_strong[j,:])[integrate_here], time_substeps[integrate_here])
 
         else:
 
@@ -199,6 +223,10 @@ class StellarModel(BaseEmissionModel):
         self.mstar = mstar_age
         self.Lbol = lbol_age
         self.q0 = q0_age
+        if (nebular_effects):
+            self.line_lum = l_lines_age
+            self.line_names = line_names_strong
+            self.line_wave = wave_lines
 
         c_um = const.c.to(u.micron / u.s).value
 
@@ -265,7 +293,7 @@ class StellarModel(BaseEmissionModel):
         Nmodels = sfh_param.shape[0]
         #n_steps = sfh_param_shape[1]
 
-        # Explicit dependence of the attenuation on stage is not currently fully implemented, but would be easy to
+        # Explicit dependence of the attenuation on stellar age is not currently fully implemented, but would be easy to
         # do so, if we make our attenuation model functions return arrays shaped like (Nmodels, Nages, N)
         if (exptau is None):
             exptau = np.full((Nmodels,len(self.wave_grid_rest)),1)
@@ -372,12 +400,6 @@ class StellarModel(BaseEmissionModel):
 
         '''
 
-        # sfh_shape = sfh.shape # expecting ndarray(Nmodels, Nages)
-        #
-        # if (len(sfh_shape) == 1):
-        #     sfh = sfh.reshape(1, sfh.size)
-        #     sfh_shape = sfh.shape
-
         if (len(sfh_param.shape) == 1):
             sfh_param = sfh_param.reshape(1, -1)
 
@@ -386,7 +408,6 @@ class StellarModel(BaseEmissionModel):
             assert (sfh.type == 'piecewise'), 'Binned stellar populations require a piecewise-defined SFH.'
 
         Nmodels = sfh_param.shape[0]
-        #Nages = sfh_shape[1]
 
         if (exptau is None):
             exptau = np.full((Nmodels,len(self.wave_grid_rest)),1)
@@ -408,10 +429,6 @@ class StellarModel(BaseEmissionModel):
                 ages_lnu_attenuated = ages_lnu_attenuated.reshape(1, self.Nages, -1)
                 ages_lnu_unattenuated = ages_lnu_unattenuated.reshape(1, self.Nages, -1)
 
-            # Integrate steps_lnu_unattenuated - steps_lnu_attenuated to get the dust luminosity per bin
-            # Comes out negative since self.nu_grid_obs is monotonically decreasing.
-            #ages_L_TIR = np.abs(trapz(ages_lnu_unattenuated - ages_lnu_attenuated, self.nu_grid_obs, axis=2))
-
             ages_lmod_attenuated = np.zeros((Nmodels, self.Nages, self.Nfilters))
             ages_lmod_unattenuated = np.zeros((Nmodels, self.Nages, self.Nfilters))
 
@@ -428,11 +445,8 @@ class StellarModel(BaseEmissionModel):
 
             return ages_lmod_attenuated, ages_lmod_unattenuated, ages_L_TIR
         else:
-            # lmod_unattenuated = np.sum(ages_lmod_unattenuated, axis=1)
-            # lmod_attenuated = np.sum(ages_lmod_attenuated, axis=1)
-            # L_TIR = np.sum(ages_L_TIR, axis=1)
 
-            lnu_attenuated, lnu_unattenuated, L_TIR = self.get_model_lnu_hires(sfh, sfh_param, exptau=exptau, exptau_youngest=exptau_youngest, stepwise=True)
+            lnu_attenuated, lnu_unattenuated, L_TIR = self.get_model_lnu_hires(sfh, sfh_param, exptau=exptau, exptau_youngest=exptau_youngest, stepwise=False)
 
             if (Nmodels == 1):
                 lnu_attenuated = lnu_attenuated.reshape(1,-1)
@@ -464,3 +478,29 @@ class StellarModel(BaseEmissionModel):
 
 
             return lmod_attenuated, lmod_unattenuated, L_TIR
+
+    def get_model_lines(self, sfh, sfh_param, stepwise=False):
+
+        if (len(sfh_param.shape) == 1):
+            sfh_param = sfh_param.reshape(1, -1)
+
+        if (self.step):
+            assert (sfh.type == 'piecewise'), 'Binned stellar populations require a piecewise-defined SFH.'
+
+        Nmodels = sfh_param.shape[0]
+
+        assert (self.nebular), 'Models were created without nebular emission; there are no lines.'
+
+
+        if stepwise:
+            ages_Lmod_lines = sfh.multiply(sfh_param, self.line_lum)
+
+            return ages_Lmod_lines
+
+        else:
+            if (self.step):
+                Lmod_lines = sfh.sum(sfh_param, self.line_lum)
+            else:
+                Lmod_lines = sfh.integrate(sfh_param, self.line_lum)
+
+            return Lmod_lines
