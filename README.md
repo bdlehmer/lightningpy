@@ -30,7 +30,7 @@ Currently, `lightning.py` is not available on [PyPI](https://pypi.org/) or [cond
 Until it is uploaded, `lightning.py` and its dependencies can be installed by cloning the repo, creating a conda environment with the required dependencies, and then installing the package:
 
 ```sh
-git clone https://github.com/bdlehmer/lightningpy.git
+git clone https://github.com/ebmonson/lightningpy.git
 cd lightningpy
 conda env create -f environment.yml
 conda activate lightning
