@@ -11,6 +11,7 @@ POSYDON file parsing should be implemented where indicated.
 
 import numpy as np
 import h5py
+from importlib.resources import files
 
 import astropy.units as u
 import astropy.constants as const
@@ -85,12 +86,13 @@ class POSYDON(BaseEmissionModel):
         # Common metadata
         self.Zmet = list(Zstars)
         self.line_names = None
+        line_names_all = None
         if 'lines' in f and 'names' in f['lines']:
-            # HDF5 stores bytes; decode to strings
-            try:
-                self.line_names = [n.decode('utf-8') for n in f['lines/names'][:]]
-            except Exception:
-                self.line_names = list(f['lines/names'][:])
+            line_names_all = np.asarray([
+                name.decode('utf-8') if isinstance(name, bytes) else str(name)
+                for name in f['lines/names'][:]
+            ])
+            self.line_names = line_names_all
 
         # Stellar quantities
         mstar = np.array(f['mstar'][:]).astype(float)   # shape: (ntime, nZ)
@@ -108,6 +110,30 @@ class POSYDON(BaseEmissionModel):
         # 'spec/neb' may have shape (ntime, nZ, nlogU, Nextra, nwave)
         has_neb = ('spec' in f) and ('neb' in f['spec'])
         if has_neb and nebular_effects:
+            if line_names_all is None or 'lum' not in f['lines'] or 'wave' not in f['lines']:
+                raise ValueError('POSYDON nebular model is missing emission-line names, luminosities, or wavelengths.')
+
+            if (line_labels is None) or (str(line_labels) == 'default'):
+                with files('lightning.data.models').joinpath('linelist_default.txt').open('r') as line_file:
+                    self.line_labels = np.loadtxt(line_file, dtype='<U16')
+            elif str(line_labels) == 'full':
+                with files('lightning.data.models').joinpath('linelist_full.txt').open('r') as line_file:
+                    self.line_labels = np.loadtxt(line_file, dtype='<U16')
+            else:
+                self.line_labels = np.asarray(line_labels, dtype=str)
+
+            missing_lines = [label for label in self.line_labels if label not in line_names_all]
+            if missing_lines:
+                raise ValueError(
+                    'Specified emission lines are not in the POSYDON database: '
+                    + ', '.join(missing_lines)
+                )
+            line_idcs = np.asarray([
+                np.flatnonzero(line_names_all == label)[0]
+                for label in self.line_labels
+            ])
+            self.wave_lines = np.asarray(f['lines/wave'][:], dtype=float)[line_idcs]
+
             spec_neb = np.array(f['spec/neb'][:]).astype(float)
             # Collapse any extraneous singleton axes to match (ntime, nZ, nlogU, nwave)
             if spec_neb.ndim == 5:
@@ -124,9 +150,11 @@ class POSYDON(BaseEmissionModel):
             self.param_descr = ['Metallicity (mass fraction, where solar = 0.020)',
                                 'log10 of the ionization parameter']
             self.param_names_fncy = [r'$Z$', r'$\log \mathcal{U}$']
-            self.param_bounds = np.array([[1e-5, 0.040],
-                                          [-4, -1]])
+            self.param_bounds = np.array([[np.min(Zstars), np.max(Zstars)],
+                                          [np.min(logU), np.max(logU)]])
         else:
+            self.line_labels = [None]
+            self.wave_lines = None
             spec_noneb = np.array(f['spec/noneb'][:]).astype(float)
             # ensure shape (ntime, nZ, nwave)
             if spec_noneb.ndim == 3:
@@ -141,7 +169,7 @@ class POSYDON(BaseEmissionModel):
             self.param_names = ['Zmet']
             self.param_descr = ['Metallicity (mass fraction, where solar = 0.020)']
             self.param_names_fncy = [r'$Z$']
-            self.param_bounds = np.array([1e-5, 0.040]).reshape(1,2)
+            self.param_bounds = np.array([np.min(Zstars), np.max(Zstars)]).reshape(1,2)
 
         # Lines luminosities (if present)
         if 'lines' in f and 'lum' in f['lines']:
@@ -232,6 +260,9 @@ class POSYDON(BaseEmissionModel):
                 arr = arr[:, :, np.newaxis, :]
 
             lines_lum = arr
+            if self.nebular:
+                lines_lum = lines_lum[..., line_idcs]
+                self.line_names = list(self.line_labels)
         else:
             lines_lum = None
 
@@ -428,23 +459,28 @@ class POSYDON(BaseEmissionModel):
                         block = lines_lum[partialbinlo, ...]
                         weights = deltat_partial
                         tmp = np.sum(block * weights.reshape((-1,) + (1,) * (block.ndim - 1)), axis=0)
-                        # reduce tmp to (nZ, Nlines)
-                        if tmp.ndim == 3:
-                            axes = list(tmp.shape)
-                            if len(self.line_names) in axes:
-                                idx_N = axes.index(len(self.line_names))
-                                if idx_N != 2:
-                                    order = [i for i in range(tmp.ndim) if i != idx_N] + [idx_N]
-                                    tmp = np.transpose(tmp, order)
-                            tmp = tmp[:, 0, :]
-                        elif tmp.ndim == 2:
-                            if tmp.shape[0] == len(self.line_names) and tmp.shape[1] == len(self.Zmet):
-                                tmp = tmp.T
-                        if tmp.shape != (len(self.Zmet), len(self.line_names)):
-                            if np.prod(tmp.shape) == len(self.Zmet) * len(self.line_names):
-                                tmp = tmp.reshape((len(self.Zmet), len(self.line_names)))
-                            else:
-                                raise ValueError(f'Cannot reduce lines_lum partial block shape {tmp.shape} to target {(len(self.Zmet), len(self.line_names))}')
+                        if self.nebular:
+                            target_shape = (len(self.Zmet), len(self.logU), len(self.line_names))
+                            if tmp.shape != target_shape:
+                                raise ValueError(f'Cannot align nebular lines_lum partial block shape {tmp.shape} to target {target_shape}')
+                        else:
+                            # Non-nebular line luminosities have no logU axis.
+                            if tmp.ndim == 3:
+                                axes = list(tmp.shape)
+                                if len(self.line_names) in axes:
+                                    idx_N = axes.index(len(self.line_names))
+                                    if idx_N != 2:
+                                        order = [i for i in range(tmp.ndim) if i != idx_N] + [idx_N]
+                                        tmp = np.transpose(tmp, order)
+                                tmp = tmp[:, 0, :]
+                            elif tmp.ndim == 2:
+                                if tmp.shape[0] == len(self.line_names) and tmp.shape[1] == len(self.Zmet):
+                                    tmp = tmp.T
+                            if tmp.shape != (len(self.Zmet), len(self.line_names)):
+                                if np.prod(tmp.shape) == len(self.Zmet) * len(self.line_names):
+                                    tmp = tmp.reshape((len(self.Zmet), len(self.line_names)))
+                                else:
+                                    raise ValueError(f'Cannot reduce lines_lum partial block shape {tmp.shape} to target {(len(self.Zmet), len(self.line_names))}')
                         llines_age[i, ...] += tmp
 
                 # Partial high-edge bin contribution
@@ -459,23 +495,28 @@ class POSYDON(BaseEmissionModel):
                         block = lines_lum[partialbinhi, ...]
                         weights = deltat_partial
                         tmp = np.sum(block * weights.reshape((-1,) + (1,) * (block.ndim - 1)), axis=0)
-                        # reduce tmp to (nZ, Nlines)
-                        if tmp.ndim == 3:
-                            axes = list(tmp.shape)
-                            if len(self.line_names) in axes:
-                                idx_N = axes.index(len(self.line_names))
-                                if idx_N != 2:
-                                    order = [i for i in range(tmp.ndim) if i != idx_N] + [idx_N]
-                                    tmp = np.transpose(tmp, order)
-                            tmp = tmp[:, 0, :]
-                        elif tmp.ndim == 2:
-                            if tmp.shape[0] == len(self.line_names) and tmp.shape[1] == len(self.Zmet):
-                                tmp = tmp.T
-                        if tmp.shape != (len(self.Zmet), len(self.line_names)):
-                            if np.prod(tmp.shape) == len(self.Zmet) * len(self.line_names):
-                                tmp = tmp.reshape((len(self.Zmet), len(self.line_names)))
-                            else:
-                                raise ValueError(f'Cannot reduce lines_lum partial block shape {tmp.shape} to target {(len(self.Zmet), len(self.line_names))}')
+                        if self.nebular:
+                            target_shape = (len(self.Zmet), len(self.logU), len(self.line_names))
+                            if tmp.shape != target_shape:
+                                raise ValueError(f'Cannot align nebular lines_lum partial block shape {tmp.shape} to target {target_shape}')
+                        else:
+                            # Non-nebular line luminosities have no logU axis.
+                            if tmp.ndim == 3:
+                                axes = list(tmp.shape)
+                                if len(self.line_names) in axes:
+                                    idx_N = axes.index(len(self.line_names))
+                                    if idx_N != 2:
+                                        order = [i for i in range(tmp.ndim) if i != idx_N] + [idx_N]
+                                        tmp = np.transpose(tmp, order)
+                                tmp = tmp[:, 0, :]
+                            elif tmp.ndim == 2:
+                                if tmp.shape[0] == len(self.line_names) and tmp.shape[1] == len(self.Zmet):
+                                    tmp = tmp.T
+                            if tmp.shape != (len(self.Zmet), len(self.line_names)):
+                                if np.prod(tmp.shape) == len(self.Zmet) * len(self.line_names):
+                                    tmp = tmp.reshape((len(self.Zmet), len(self.line_names)))
+                                else:
+                                    raise ValueError(f'Cannot reduce lines_lum partial block shape {tmp.shape} to target {(len(self.Zmet), len(self.line_names))}')
                         llines_age[i, ...] += tmp
 
 
@@ -824,7 +865,7 @@ class POSYDON(BaseEmissionModel):
             return lmod_attenuated, lmod_unattenuated, L_TIR
 
 
-    def get_model_lines(self, sfh, sfh_param, params, stepwise=False):
+    def get_model_lines(self, sfh, sfh_param, params, exptau=None, stepwise=False):
         '''Get the integrated luminosity of all the lines available to the nebular model.
 
         See self.line_names for a full list of lines. In the future we'll need to redden these lines
@@ -861,6 +902,11 @@ class POSYDON(BaseEmissionModel):
         assert (self.nebular), 'Models were created without nebular emission; there are no lines.'
         assert (params.shape[0] == Nmodels), 'First dimension of logU array must match first dimension of SFH.'
 
+        if exptau is None:
+            exptau = np.ones((Nmodels, len(self.wave_lines)))
+        else:
+            assert (exptau.shape[0] == Nmodels), 'First dimension of exptau must match first dimension of SFH.'
+
         #print(self.line_lum)
         lines_transp = np.transpose(self.line_lum, axes=[1,2,0,3])
         # Handle case where metallicity grid has a single point: interpolate only in logU
@@ -887,8 +933,9 @@ class POSYDON(BaseEmissionModel):
 
         if stepwise:
             ages_Lmod_lines = sfh.multiply(sfh_param, L_lines)
+            ages_Lmod_lines_ext = exptau[:,None,:] * ages_Lmod_lines
 
-            return ages_Lmod_lines
+            return ages_Lmod_lines_ext, ages_Lmod_lines
 
         else:
             if (self.step):
@@ -896,5 +943,5 @@ class POSYDON(BaseEmissionModel):
             else:
                 Lmod_lines = sfh.integrate(sfh_param, L_lines)
 
-            return Lmod_lines
-
+            Lmod_lines_ext = exptau * Lmod_lines
+            return Lmod_lines_ext, Lmod_lines

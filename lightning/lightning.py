@@ -73,9 +73,12 @@ class Lightning:
     wave_grid : tuple (3,), or np.ndarray, (Nwave,), float32, optional
         Either a tuple of (lo, hi, Nwave) specifying a log-spaced rest-frame wavelength grid, or an array
         giving the wavelengths directly. (Default: (0.1, 1000, 1200))
-    stellar_type : {'PEGASE', 'PEGASE-A24', 'BPASS', 'BPASS-A24', 'BPASS-ULX-G24'}
+    stellar_type : {'PEGASE', 'PEGASE-A24', 'BPASS', 'BPASS-A24', 'BPASS-ULX-G24', 'POSYDON'}
         String specifying the simple stellar population models to use. 'PEGASE' gives the stellar population models
         used in IDL Lightning (Doore+2023). (Default: 'PEGASE')
+    binaries : bool
+        If ``True``, use the POSYDON binary stellar-evolution grid; otherwise use the single-star grid.
+        This option is only used for ``stellar_type='POSYDON'``. (Default: True)
     line_labels : np.ndarray, (Nlines,), string, optional
         Line labels in the format used by pyCloudy. See `lightning/models/linelist_full.txt` for the
         complete list of available lines in the grid and their format. (Default: None)
@@ -196,6 +199,7 @@ class Lightning:
                  flux_obs=None, flux_obs_unc=None,
                  wave_grid=(0.1, 1000, 1200),
                  stellar_type='PEGASE',
+                 binaries=True,
                  line_labels=None,
                  line_flux=None, line_flux_unc=None,
                  line_index=None,
@@ -234,10 +238,10 @@ class Lightning:
             self.redshift = redshift
             DL = self.cosmology.luminosity_distance(self.redshift).value
 
-            if (DL < 10):
-                warnings.warn('Redshift results in a luminosity distance less than 10 Mpc. Setting DL to 10 Mpc to convert flux/uncertainty to Lnu.',
+            if (DL < 1):
+                warnings.warn('Redshift results in a luminosity distance less than 1 Mpc. Setting DL to 1 Mpc to convert flux/uncertainty to Lnu.',
                                AstropyUserWarning)
-                DL = 10
+                DL = 1
 
         else:
             if (lum_dist is not None):
@@ -436,6 +440,7 @@ class Lightning:
             raise ValueError("Stellar type '%s' not understood." % (stellar_type))
         else:
             self.stellar_type = stellar_type
+            self.binaries = binaries
             self._setup_stellar(nebula_lognH)
 
         t3 = time.time()
@@ -691,7 +696,9 @@ class Lightning:
         mJy_to_cgs = 1e-26
         cgs_to_Lsun = (u.erg / u.s /u.Hz).to(u.solLum / u.Hz)
 
-        FtoL = 4 * np.pi * (self.DL * Mpc_to_cm) ** 2 * mJy_to_cgs * cgs_to_Lsun
+        lgFtoL = np.log10(4 * np.pi * mJy_to_cgs * cgs_to_Lsun) + 2.0*np.log10(self.DL * Mpc_to_cm)
+        FtoL = 10**lgFtoL
+        #FtoL = 4 * np.pi * (self.DL * Mpc_to_cm) ** 2 * mJy_to_cgs * cgs_to_Lsun
 
         return FtoL * flux
 
@@ -703,7 +710,9 @@ class Lightning:
         Mpc_to_cm = u.Mpc.to(u.cm)
         cgs_to_Lsun = (u.erg / u.s).to(u.solLum)
 
-        FtoL = 4 * np.pi * (self.DL * Mpc_to_cm) ** 2 * cgs_to_Lsun
+        lgFtoL = np.log10(4 * np.pi * cgs_to_Lsun) + 2.0*np.log10(self.DL * Mpc_to_cm)
+        FtoL = 10**lgFtoL
+        #FtoL = 4 * np.pi * (self.DL * Mpc_to_cm) ** 2 * cgs_to_Lsun
 
         return FtoL * flux
 
@@ -747,7 +756,8 @@ class Lightning:
                                         lognH=nebula_lognH,
                                         wave_grid=self.wave_grid_rest,
                                         dust_grains=self.nebula_dust,
-                                        line_labels=self.line_labels)
+                                        line_labels=self.line_labels,
+                                        binaries=self.binaries)
 
         elif (self.stellar_type == 'PEGASE-A24'):
             if self.SFH_type == 'Burst':
@@ -2188,6 +2198,7 @@ class Lightning:
                 'flux_obs_unc': self._flux_unc.tolist() if self._flux_unc is not None else None,
                 'wave_grid': self.wave_grid_rest.tolist(),
                 'stellar_type': self.stellar_type,
+                'binaries': self.binaries,
                 'SFH_type': self.SFH_type,
                 'ages': self.ages.tolist(),
                 'atten_type': self.atten_type,
@@ -2261,11 +2272,12 @@ class Lightning:
                         flux_obs_unc=config['flux_obs_unc'],
                         wave_grid=np.array(config['wave_grid']),
                         stellar_type=config['stellar_type'],
-                        line_flux=config['line_flux'],
-                        line_flux_unc=config['line_flux_unc'],
-                        line_index=config['line_index'],
-                        nebula_lognH=config['nebula_lognH'],
-                        nebula_dust=config['nebula_dust'],
+                        binaries=config.get('binaries', True),
+                        line_flux=config.get('line_flux'),
+                        line_flux_unc=config.get('line_flux_unc'),
+                        line_index=config.get('line_index'),
+                        nebula_lognH=config.get('nebula_lognH', 2.0),
+                        nebula_dust=config.get('nebula_dust', False),
                         SFH_type=config['SFH_type'],
                         ages=ages,
                         atten_type=config['atten_type'],
@@ -2280,7 +2292,6 @@ class Lightning:
                         xray_arf=config['xray_arf'],
                         xray_exposure=config['xray_exposure'],
                         galactic_NH=config['galactic_NH'],
-                        lightning_filter_path=config['lightning_filter_path'],
                         print_setup_time=False,
                         model_unc=np.array(config['model_unc']),
                         cosmology=FlatLambdaCDM(H0=config['cosmology']['H0'], Om0=config['cosmology']['Om0'])
